@@ -356,14 +356,27 @@
         "notifyCooldownMin": {
           "type": "number",
           "min": 0,
-          "default": 15,
+          "default": 60,
           "label": {
             "de": "Notify Cooldown (Minuten)",
             "en": "Notify cooldown (minutes)"
           },
           "help": {
-            "de": "Mindestabstand zwischen zwei Benachrichtigungen pro Station. 0 = kein Cooldown.",
-            "en": "Minimum time between notifications per station. 0 = no cooldown."
+            "de": "Mindestabstand zwischen zwei automatischen Meldungen pro Station, auch nach Fahrzeugbewegung. 0 = kein zeitlicher Cooldown. Am gleichen Standort bleibt die Meldung unabhängig davon gesperrt.",
+            "en": "Minimum time between automatic notifications per station, even after vehicle movement. 0 = no time cooldown. Notifications remain blocked at the same location regardless."
+          }
+        },
+        "notifyMovementM": {
+          "type": "number",
+          "min": 1,
+          "default": 100,
+          "label": {
+            "de": "GPS-Bewegungstoleranz (m)",
+            "en": "GPS movement threshold (m)"
+          },
+          "help": {
+            "de": "Erst eine Standortänderung um mindestens diese Entfernung, bestätigt nach 30 Sekunden, gibt die Stationsmeldung wieder frei. Die zeitliche Sperre gilt weiterhin.",
+            "en": "Only a position change of at least this distance, confirmed after 30 seconds, rearms a station notification. The time cooldown still applies."
           }
         },
         "nearestType2Enabled": {

@@ -3,6 +3,7 @@
 const utils = require('@iobroker/adapter-core');
 const axios = require('axios');
 const IO_PKG = require('./io-package.json');
+const { NotificationGuard, configNumber, validPosition } = require('./lib/notification-guard');
 const VERSION = (IO_PKG && IO_PKG.common && IO_PKG.common.version) ? IO_PKG.common.version : '0.0.0';
 const TOMTOM_LOGO_PATH = '/adapter/cpt/tomtom.png';
 
@@ -20,6 +21,18 @@ function parseNumberLocale(v) {
     return Number.isFinite(n) ? n : NaN;
 }
 
+
+function parseGpsCoordinate(v) {
+    if (typeof v === 'number') return v;
+    if (typeof v !== 'string' || !/^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)\s*°?$/.test(v.trim())) return NaN;
+    return parseNumberLocale(v);
+}
+
+function parseSoc(v) {
+    if (typeof v === 'string' && !/^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)\s*%?$/.test(v.trim())) return NaN;
+    const n = parseNumberLocale(v);
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? n : NaN;
+}
 
 function isTrue(v) {
     return v === true || v === 'true' || v === 1 || v === '1' || v === 'on' || v === 'yes';
@@ -68,7 +81,6 @@ class CptAdapter extends utils.Adapter {
         this.visHtmlMobileEnabled = (this.config && this.config.visHtmlMobileEnabled !== undefined) ? isTrue(this.config.visHtmlMobileEnabled) : true;
 
         // transition detection (per stationPrefix)
-        this.lastFreePortsByStation = {};
         this.stationPrefixByName = {};
         this.stationPrefixByDeviceId = {};
 
@@ -110,17 +122,16 @@ class CptAdapter extends utils.Adapter {
             ? Number(this.config.notifyMaxDistanceM)
             : 500;
 
-        this.notifyCooldownMin = (this.config && this.config.notifyCooldownMin !== undefined && this.config.notifyCooldownMin !== null && this.config.notifyCooldownMin !== '')
-            ? Number(this.config.notifyCooldownMin)
-            : 15;
+        this.notifyCooldownMin = configNumber(this.config?.notifyCooldownMin, 60, 0);
+        this.notifyMovementM = configNumber(this.config?.notifyMovementM, 100, 1);
+        this.notifyGuard = null;
+        this.notificationGpsValid = false;
+        this.notificationDistanceRevision = 0;
+        this.notificationDistanceReady = true;
+        this.notificationQueue = Promise.resolve();
+        this.notificationMemoryDirty = false;
+        this.stationPollPromise = null;
 
-        // per-station notify memory to avoid duplicates
-        // notifiedPosKey: last car position key (rounded) for which we already notified while station was free
-        this.notifyMetaByStation = {}; // { [stationPrefixRel]: { notifiedPosKey:string|null, lastSent:number } }
-
-        // per-port status cache (to detect transitions to "available")
-        this.lastPortStatusByKey = {}; // { ["stations.<city>.<station>|<outlet>"]: "available"|... }
-        this.stationPrefixes = [];
         this.enabledStations = [];
         this.refreshRunning = false;
         this.lastManualRefreshTs = 0;
@@ -128,7 +139,6 @@ class CptAdapter extends utils.Adapter {
 
         // remember which incomplete stations were already warned (avoid log spam)
         this.invalidStationWarned = new Set();
-        this.stationInfoByPrefix = {}; // { [prefix]: { city, name } }
 
         this.on('ready', this.onReady.bind(this));
         this.on('stateChange', this.onStateChange.bind(this));
@@ -526,10 +536,15 @@ class CptAdapter extends utils.Adapter {
         // If nothing matches, do nothing (subscriptions define recipients)
         if (!matches.length) return { ok: 0, failed: 0, note: 'no_subscriptions' };
 
+        const labels = new Map();
         for (const s of matches) {
             const recipientLabel = (s.recipient || '').toString().trim();
-            if (!recipientLabel) continue;
-            await this.sendAvailableNotification({
+            if (recipientLabel) labels.set(recipientLabel.toLowerCase(), recipientLabel);
+        }
+        let ok = 0;
+        let failed = 0;
+        for (const recipientLabel of labels.values()) {
+            const result = await this.sendAvailableNotification({
                 isTest,
                 station: stationName,
                 city,
@@ -537,8 +552,10 @@ class CptAdapter extends utils.Adapter {
                 portCount,
                 onlyLabel: recipientLabel,
             });
+            ok += result.ok;
+            failed += result.failed;
         }
-        return { ok: matches.length, failed: 0, note: 'subscriptions' };
+        return { ok, failed, note: 'subscriptions' };
     }
 
     async sendTestNotifyForPrefix(stationPrefixRel) {
@@ -563,6 +580,12 @@ class CptAdapter extends utils.Adapter {
 
     async ensureToolsObjects() {
         await this.setObjectNotExistsAsync('tools', { type: 'channel', common: { name: 'Tools' }, native: {} });
+
+        await this.setObjectNotExistsAsync('tools.notificationMemory', {
+            type: 'state',
+            common: { name: 'Benachrichtigungssperre (intern, dauerhaft)', type: 'string', role: 'json', read: true, write: false },
+            native: {},
+        });
 
         await this.setObjectNotExistsAsync('tools.export', {
             type: 'state',
@@ -719,10 +742,10 @@ class CptAdapter extends utils.Adapter {
 
         const latRaw = lat && lat.val !== undefined ? lat.val : undefined;
         const lonRaw = lon && lon.val !== undefined ? lon.val : undefined;
-        const latN = latRaw !== undefined ? parseNumberLocale(latRaw) : NaN;
-        const lonN = lonRaw !== undefined ? parseNumberLocale(lonRaw) : NaN;
+        const latN = latRaw !== undefined ? parseGpsCoordinate(latRaw) : NaN;
+        const lonN = lonRaw !== undefined ? parseGpsCoordinate(lonRaw) : NaN;
         this.log.debug(`Auto init: latId='${this.carLatStateId}' val='${latRaw}' parsed=${latN}; lonId='${this.carLonStateId}' val='${lonRaw}' parsed=${lonN}`);
-        if (Number.isFinite(latN) && Number.isFinite(lonN)) {
+        if (validPosition(latN, lonN)) {
             this.carLat = latN;
             this.carLon = lonN;
             await this.setStateAsync('car.lat', { val: this.carLat, ack: true });
@@ -766,7 +789,7 @@ class CptAdapter extends utils.Adapter {
         if (!this.carSocStateId) return;
         const st = await this.getForeignStateAsync(this.carSocStateId).catch(() => null);
         const raw = st && st.val !== undefined ? st.val : undefined;
-        const soc = raw !== undefined ? parseNumberLocale(raw) : NaN;
+        const soc = raw !== undefined ? parseSoc(raw) : NaN;
         this.log.debug(`Auto init SoC: socId='${this.carSocStateId}' val='${raw}' parsed=${soc}`);
         if (Number.isFinite(soc)) {
             this.carSoc = soc;
@@ -1086,8 +1109,11 @@ class CptAdapter extends utils.Adapter {
     }
 
     async updateCarSoc(soc, source) {
-        const socN = parseNumberLocale(soc);
-        if (!Number.isFinite(socN)) return;
+        const socN = parseSoc(soc);
+        if (!Number.isFinite(socN)) {
+            this.carSoc = null;
+            return;
+        }
         this.carSoc = socN;
         await this.setStateAsync('car.soc', { val: socN, ack: true });
         if (source) {
@@ -1100,11 +1126,13 @@ class CptAdapter extends utils.Adapter {
 
     async updateCarPosition(lat, lon, source) {
         try {
-            const latNum = parseNumberLocale(lat);
-            const lonNum = parseNumberLocale(lon);
+            const latNum = parseGpsCoordinate(lat);
+            const lonNum = parseGpsCoordinate(lon);
 
-            if (!Number.isFinite(latNum) || !Number.isFinite(lonNum)) {
+            this.notificationGpsValid = validPosition(latNum, lonNum);
+            if (!this.notificationGpsValid) {
                 this.log.debug('Auto pos: invalid lat/lon');
+                await this.updateNotificationPosition();
                 return;
             }
 
@@ -1113,6 +1141,9 @@ class CptAdapter extends utils.Adapter {
             const changed = (!Number.isFinite(prevLat) || !Number.isFinite(prevLon) || prevLat !== latNum || prevLon !== lonNum);
             this.carLat = latNum;
             this.carLon = lonNum;
+            const distanceRevision = changed ? ++this.notificationDistanceRevision : this.notificationDistanceRevision;
+            if (changed) this.notificationDistanceReady = false;
+            await this.updateNotificationPosition();
 
             await this.updateStateIfChanged('car.lat', latNum);
             await this.updateStateIfChanged('car.lon', lonNum);
@@ -1123,13 +1154,16 @@ class CptAdapter extends utils.Adapter {
             if (changed) {
                 // Update distances immediately so notify filters have fresh values
                 await this.updateDistancesForAllStations();
+                if (distanceRevision === this.notificationDistanceRevision) this.notificationDistanceReady = true;
 
                 this.scheduleCarDistanceUpdate('carPosChange');
                 this.scheduleNearestType2Update('carPosChange');
 
-                // Allow notifications again when the position (grid) changed
-                await this.handleCarContextChange('carPosChange');
             }
+
+            // Repeated GPS samples can confirm a real movement; jitter cannot
+            // by itself reset the persisted notification latch.
+            await this.handleCarContextChange('carPosChange');
         } catch (e) {
             this.log.warn('updateCarPosition Fehler: ' + (e && e.message ? e.message : e));
         }
@@ -1167,102 +1201,107 @@ class CptAdapter extends utils.Adapter {
     }
 
 
-    getNotifyMeta(stationPrefixRel) {
-        if (!this.notifyMetaByStation[stationPrefixRel]) {
-            this.notifyMetaByStation[stationPrefixRel] = { notifiedPosKey: null, lastSent: 0 };
-        }
-        return this.notifyMetaByStation[stationPrefixRel];
+    queueNotificationWork(work) {
+        const next = this.notificationQueue.then(work);
+        this.notificationQueue = next.catch((err) => {
+            this.log.warn(`Benachrichtigungslogik: ${err?.message || err}`);
+        });
+        return this.notificationQueue;
     }
 
-    getCarPosKey() {
-        // Round to 3 decimals (~111m) to avoid jitter-related spam
-        if (!Number.isFinite(this.carLat) || !Number.isFinite(this.carLon)) return null;
-        const lat = Math.round(this.carLat * 1000) / 1000;
-        const lon = Math.round(this.carLon * 1000) / 1000;
-        return `${lat.toFixed(3)}:${lon.toFixed(3)}`;
+    async loadNotificationMemory() {
+        const state = await this.getStateAsync('tools.notificationMemory');
+        let saved = {};
+        if (state?.val) {
+            saved = JSON.parse(String(state.val));
+            if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+                throw new Error('Ungültiger Benachrichtigungsspeicher');
+            }
+        }
+        this.notifyGuard = new NotificationGuard(saved, {
+            movementM: this.notifyMovementM,
+            cooldownMin: this.notifyCooldownMin,
+        });
     }
 
-    getExitDistanceM() {
-        const enter = Number(this.notifyMaxDistanceM);
-        if (!Number.isFinite(enter) || enter <= 0) return null;
-        return Math.round(enter * 1.1); // 500 -> 550
+    async persistNotificationMemory() {
+        await this.setStateAsync('tools.notificationMemory', {
+            val: JSON.stringify(this.notifyGuard.snapshot()), ack: true,
+        });
+        this.notificationMemoryDirty = false;
     }
 
-    async computeInRange(stationPrefixRel) {
-        const meta = this.getNotifyMeta(stationPrefixRel);
-        const enter = Number(this.notifyMaxDistanceM);
-        const exit = this.getExitDistanceM();
+    async observeNotificationPosition() {
+        if (!this.notifyGuard) return;
+        const lat = this.notificationGpsValid ? this.carLat : null;
+        const lon = this.notificationGpsValid ? this.carLon : null;
+        if (this.notifyGuard.observePosition(lat, lon)) this.notificationMemoryDirty = true;
+        if (this.notificationMemoryDirty) await this.persistNotificationMemory();
+    }
 
-        const st = await this.getStateAsync(`${stationPrefixRel}.distance.m`).catch(() => null);
-        const d = st && st.val !== undefined && st.val !== null ? Number(st.val) : NaN;
-        if (!Number.isFinite(d)) {
-            // If we cannot determine distance, treat as out of range
-            const prev = meta.inRange;
-            meta.inRange = false;
-            return { prev, now: false, entered: false, exited: prev, distanceM: null };
-        }
-
-        const prev = meta.inRange;
-        let now = prev;
-
-        if (prev) {
-            if (Number.isFinite(exit) && d >= exit) now = false;
-        } else {
-            if (Number.isFinite(enter) && d <= enter) now = true;
-        }
-
-        meta.inRange = now;
-        return { prev, now, entered: !prev && now, exited: prev && !now, distanceM: d };
+    async updateNotificationPosition() {
+        return this.queueNotificationWork(() => this.observeNotificationPosition());
     }
 
     stationHasNotifyTarget(stationPrefixRel, stationName) {
         return this.getSubscriptions().some((s) =>
-            s && isTrue(s.enabled) && this.subscriptionMatchesStation(s.station, stationPrefixRel, stationName)
+            s && isTrue(s.enabled) && String(s.recipient || '').trim() &&
+            this.subscriptionMatchesStation(s.station, stationPrefixRel, stationName)
         );
     }
 
-    async attemptNotifyForStation({ stationPrefixRel, city, stationName, freePorts, portCount, reason }) {
-        const meta = this.getNotifyMeta(stationPrefixRel);
+    async attemptNotifyForStation(key, reason) {
+        return this.queueNotificationWork(async () => {
+            if (!this.notifyGuard) return;
+            await this.observeNotificationPosition();
+            const interval = configNumber(this.config?.interval, 5, 1);
+            const maxAgeMs = (2 * interval + 1) * 60_000;
+            const context = this.notifyGuard.available(key, maxAgeMs);
+            if (!context || !this.notificationDistanceReady || !this.notifyGuard.canNotify(key)) return;
+            const { stationPrefixRel, city, stationName, freePorts, portCount } = context;
+            if (!this.stationHasNotifyTarget(stationPrefixRel, stationName)) return;
 
-        const posKey = this.getCarPosKey();
+            const position = { lat: this.carLat, lon: this.carLon, soc: this.carSoc };
+            const soc = await this.passesNotifyFilters(stationPrefixRel);
+            if (!soc.ok) return;
 
-        // Reset notified when station is not free anymore
-        if (!(Number(freePorts) > 0)) {
-            meta.notifiedPosKey = null;
-            return;
-        }
+            // Recheck after awaiting the distance state: a concurrent poll
+            // may have invalidated the availability or the GPS may have changed.
+            await this.observeNotificationPosition();
+            if (this.notifyGuard.available(key, maxAgeMs) !== context || !this.notificationDistanceReady || !this.notifyGuard.canNotify(key) ||
+                position.lat !== this.carLat || position.lon !== this.carLon || position.soc !== this.carSoc) return;
 
-        // Require a stable car position (needed for distance filter + "notify again only after position changed")
-        if (!posKey) return;
+            const previous = this.notifyGuard.reserve(key);
+            this.notificationMemoryDirty = true;
+            try {
+                // Commit the latch before dispatch so a restart cannot repeat it.
+                await this.persistNotificationMemory();
+            } catch (err) {
+                this.notifyGuard.rollback(key, previous);
+                this.notificationMemoryDirty = true;
+                throw err;
+            }
 
-        // Only one notification per free phase AND car position key
-        if (meta.notifiedPosKey && meta.notifiedPosKey === posKey) return;
-
-        // Station toggle OR subscriptions decide whether station is relevant
-        const notifyState = await this.getStateAsync(`${stationPrefixRel}.notifyOnAvailable`).catch(() => null);
-        const notifyEnabled = notifyState?.val === true;
-        const hasSubs = this.stationHasNotifyTarget(stationPrefixRel, stationName);
-
-        // Active subscriptions define recipients. The legacy station toggle must not block a valid subscription.
-        if (!hasSubs) return;
-
-        // Filters: SoC + distance must be determinable and pass
-        const f = await this.passesNotifyFilters(stationPrefixRel);
-        if (!f.ok) {
-            const reasons = [];
-            if (!f.socOk) reasons.push(`SoC nicht unter ${this.notifySocBelow}% (SoC=${f.soc ?? 'n/a'})`);
-            if (!f.distanceOk) reasons.push(`Distanz > ${this.notifyMaxDistanceM}m (dist=${f.distanceM ?? 'n/a'})`);
-            this.log.debug(`Notify übersprungen (${reason}): ${stationName} (${city}) – ${reasons.join(', ')}`);
-            return;
-        }
-
-        await this.notifySubscribers({ stationPrefixRel, city, stationName, freePorts, portCount, isTest: false });
-        meta.notifiedPosKey = posKey;
-        meta.lastSent = Date.now();
-        this.log.info(`Notify (${reason}): ${stationName} (${city}) freePorts=${freePorts}/${portCount} (SoC=${f.soc ?? 'n/a'}%, dist=${f.distanceM ?? 'n/a'}m)`);
+            if (this.notifyGuard.available(key, maxAgeMs) !== context || !this.notificationGpsValid || !this.notificationDistanceReady ||
+                position.lat !== this.carLat || position.lon !== this.carLon || position.soc !== this.carSoc) {
+                this.notifyGuard.rollback(key, previous);
+                this.notificationMemoryDirty = true;
+                await this.persistNotificationMemory();
+                return;
+            }
+            const result = await this.notifySubscribers({
+                stationPrefixRel, city, stationName, freePorts, portCount, isTest: false,
+            });
+            if (!result.ok) {
+                this.notifyGuard.rollback(key, previous);
+                this.notificationMemoryDirty = true;
+                await this.persistNotificationMemory();
+                return;
+            }
+            this.log.info(`Notify (${reason}): ${stationName} (${city}) freePorts=${freePorts}/${portCount} (SoC=${soc.soc ?? 'n/a'}%, dist=${soc.distanceM ?? 'n/a'}m)`);
+        });
     }
 
-    
     async ensureStationObjects(stationPrefix, station, cityName) {
         await this.setObjectNotExistsAsync(stationPrefix, { type: 'channel', common: { name: station.name }, native: {} });
 
@@ -1471,7 +1510,6 @@ class CptAdapter extends utils.Adapter {
                 await this.updateStateIfChanged(`${portPrefix}.displayPlugType`, '');
                 await this.updateStateIfChanged(`${portPrefix}.maxPowerKw`, null);
                 await this.setStateAsync(`${portPrefix}.lastUpdate`, { val: new Date().toISOString(), ack: true });
-                delete this.lastPortStatusByKey[`${stationPrefix}|${n}`];
                 this.log.debug(`Bereinige veralteten Portstatus: ${portPrefix}`);
             }
         } catch (e) {
@@ -1480,9 +1518,25 @@ class CptAdapter extends utils.Adapter {
     }
 
     async updateAllStations(stations) {
+        if (this.stationPollPromise) return this.stationPollPromise;
+        this.stationPollPromise = this.pollStations(stations);
+        try {
+            return await this.stationPollPromise;
+        } finally {
+            this.stationPollPromise = null;
+        }
+    }
+
+    async pollStations(stations) {
+        await this.updateNotificationPosition();
         const currentPrefixes = new Set();
+        const currentNotifyKeys = new Set();
         for (const st of stations) {
             if (st.enabled === false) continue;
+            const notifyKey = String(st.deviceId1);
+            const firstNotifySample = !currentNotifyKeys.has(notifyKey);
+            currentNotifyKeys.add(notifyKey);
+            if (firstNotifySample) this.notifyGuard?.beginAvailabilityCheck(notifyKey);
 
             const data1 = await this.safeFetch(st.deviceId1);
             const data2 = st.deviceId2 ? await this.safeFetch(st.deviceId2) : null;
@@ -1500,10 +1554,6 @@ class CptAdapter extends utils.Adapter {
             await this.ensureCityChannel(`stations.${cityKey}`, city);
             await this.ensureStationObjects(stationPrefix, st, city);
 
-                        // remember station prefixes for car-trigger notifications
-            if (!this.stationPrefixes.includes(stationPrefix)) this.stationPrefixes.push(stationPrefix);
-            this.stationInfoByPrefix[stationPrefix] = { city, name: st.name };
-
             const gps = this.extractGps(data1, data2);
             if (gps) {
                 await this.updateStateIfChanged(`${stationPrefix}.gps.lat`, gps.lat);
@@ -1515,6 +1565,7 @@ class CptAdapter extends utils.Adapter {
             await this.updateDistanceForStation(stationPrefix, gps);
 
             if (st.enabled === false) {
+                this.notifyGuard?.availability.delete(notifyKey);
                 await this.updateStateIfChanged(`${stationPrefix}.statusDerived`, 'deaktiviert');
                 await this.updateStatusAgeMin(stationPrefix);
                 await this.updateStateIfChanged(`${stationPrefix}.portCount`, 0);
@@ -1531,7 +1582,7 @@ class CptAdapter extends utils.Adapter {
             // validity check: hide stations with incomplete base data (e.g. missing city/gps/ports)
             const cityName = String(city || '').trim();
             const isUnknownCity = !cityName || cityName === 'Unbekannt';
-            const hasGps = gps && Number.isFinite(gps.lat) && Number.isFinite(gps.lon);
+            const hasGps = gps && validPosition(gps.lat, gps.lon);
             const hasPorts = Number.isFinite(portCount) && portCount > 0;
             const hasName = !!String(st.name || '').trim();
             const valid = hasName && !isUnknownCity && hasGps && hasPorts;
@@ -1547,8 +1598,6 @@ class CptAdapter extends utils.Adapter {
             }
 
 
-            let anyPortBecameAvailable = false;
-
             await this.updateStateIfChanged(`${stationPrefix}.portCount`, portCount);
             await this.updateStateIfChanged(`${stationPrefix}.freePorts`, freePorts);
             await this.updateStateIfChanged(`${stationPrefix}.statusDerived`, derived);
@@ -1560,15 +1609,6 @@ class CptAdapter extends utils.Adapter {
                 const port = ports[i] || {};
                 const outletNumber = port.outletNumber ?? i + 1;
                 const portPrefix = await this.ensurePortObjects(stationPrefix, outletNumber);
-
-                // detect transition to "available" per port (for notifications)
-                const curStatusNorm = this.normalizeStatus(port?.statusV2 || port?.status);
-                const cacheKey = `${stationPrefix}|${outletNumber}`;
-                const prevStatusNorm = this.lastPortStatusByKey[cacheKey];
-                if (prevStatusNorm !== undefined && prevStatusNorm !== 'available' && curStatusNorm === 'available') {
-                    anyPortBecameAvailable = true;
-                }
-                this.lastPortStatusByKey[cacheKey] = curStatusNorm;
 
                 const connector0 = Array.isArray(port.connectorList) && port.connectorList.length ? port.connectorList[0] : null;
                 const displayPlugType = connector0?.displayPlugType ? String(connector0.displayPlugType) : '';
@@ -1587,16 +1627,13 @@ class CptAdapter extends utils.Adapter {
 
             await this.cleanupObsoletePortStates(stationPrefix, portCount);
 
-            // notify logic: when any port transitions to "available"
-            if (anyPortBecameAvailable) {
-                await this.attemptNotifyForStation({
-                    stationPrefixRel: stationPrefix,
-                    city,
-                    stationName: st.name,
-                    freePorts,
-                    portCount,
-                    reason: 'portAvailable',
-                });
+            // Availability must be confirmed by two consecutive successful polls.
+            // Polls also retry eligible notifications after the cooldown expires.
+            if (firstNotifySample) {
+                this.notifyGuard?.observeAvailability(notifyKey, {
+                    stationPrefixRel: stationPrefix, city, stationName: st.name, freePorts, portCount,
+                }, valid);
+                await this.attemptNotifyForStation(notifyKey, 'availabilityPoll');
             }
 
             this.scheduleVisHtmlUpdate('state change');
@@ -1604,6 +1641,11 @@ class CptAdapter extends utils.Adapter {
             this.log.debug(`Aktualisiert: ${st.name} city=${city} freePorts=${freePorts}/${portCount} derived=${derived}`);
         }
 
+        if (this.notifyGuard) {
+            for (const key of this.notifyGuard.availability.keys()) {
+                if (!currentNotifyKeys.has(key)) this.notifyGuard.availability.delete(key);
+            }
+        }
         this.scheduleVisHtmlUpdate('poll finished');
         this.scheduleNearestType2Update('poll finished');
         // remove objects for stations that were removed from config
@@ -1712,29 +1754,10 @@ async cleanupObsoleteStations(currentPrefixes) {
 
     async handleCarContextChange(reason = 'car') {
         try {
-            if (!Array.isArray(this.stationPrefixes) || !this.stationPrefixes.length) return;
-
-            for (const prefix of this.stationPrefixes) {
-                const freeSt = await this.getStateAsync(`${prefix}.freePorts`).catch(() => null);
-                const freePorts = freeSt?.val !== undefined ? Number(freeSt.val) : NaN;
-                if (!Number.isFinite(freePorts) || freePorts <= 0) {
-                    // clear notify memory when station is not free
-                    this.getNotifyMeta(prefix).notifiedPosKey = null;
-                    continue;
-                }
-
-                const info = this.stationInfoByPrefix[prefix] || {};
-                const portCountSt = await this.getStateAsync(`${prefix}.portCount`).catch(() => null);
-                const portCount = portCountSt?.val !== undefined ? Number(portCountSt.val) : undefined;
-
-                await this.attemptNotifyForStation({
-                    stationPrefixRel: prefix,
-                    city: info.city || prefix.split('.')[1] || '',
-                    stationName: info.name || prefix.split('.').pop(),
-                    freePorts,
-                    portCount,
-                    reason,
-                });
+            await this.updateNotificationPosition();
+            if (!this.notifyGuard) return;
+            for (const key of this.notifyGuard.availability.keys()) {
+                await this.attemptNotifyForStation(key, reason);
             }
         } catch (e) {
             this.log.debug(`handleCarContextChange failed: ${e.message}`);
@@ -2348,14 +2371,21 @@ async onReady() {
 
         this.notifySocBelow = (this.config && this.config.notifySocBelow !== undefined && this.config.notifySocBelow !== null && this.config.notifySocBelow !== '') ? Number(this.config.notifySocBelow) : 30;
         this.notifyMaxDistanceM = (this.config && this.config.notifyMaxDistanceM !== undefined && this.config.notifyMaxDistanceM !== null && this.config.notifyMaxDistanceM !== '') ? Number(this.config.notifyMaxDistanceM) : 500;
-        this.notifyCooldownMin = (this.config && this.config.notifyCooldownMin !== undefined && this.config.notifyCooldownMin !== null && this.config.notifyCooldownMin !== '') ? Number(this.config.notifyCooldownMin) : 15;
+        this.notifyCooldownMin = configNumber(this.config?.notifyCooldownMin, 60, 0);
+        this.notifyMovementM = configNumber(this.config?.notifyMovementM, 100, 1);
 
-        this.log.debug(`Config (car): latId='${this.carLatStateId}' lonId='${this.carLonStateId}' socId='${this.carSocStateId}' connectedId='${this.carConnectedStateId}' chargingId='${this.carChargingStateId}' latStatic=${this.carLatStatic} lonStatic=${this.carLonStatic} socBelow=${this.notifySocBelow} maxDistM=${this.notifyMaxDistanceM} cooldownMin=${this.notifyCooldownMin}`);
+        this.log.debug(`Config (car): latId='${this.carLatStateId}' lonId='${this.carLonStateId}' socId='${this.carSocStateId}' connectedId='${this.carConnectedStateId}' chargingId='${this.carChargingStateId}' latStatic=${this.carLatStatic} lonStatic=${this.carLonStatic} socBelow=${this.notifySocBelow} maxDistM=${this.notifyMaxDistanceM} cooldownMin=${this.notifyCooldownMin} movementM=${this.notifyMovementM}`);
         this.log.debug(`Config (tomtom): enabled=${this.getTomTomEnabled()} traffic=${this.tomtomTraffic} cacheMin=${this.tomtomCacheMin}`);
 
         await this.ensureToolsObjects();
         await this.ensureCarObjects();
         await this.ensureNearestType2Objects();
+        try {
+            await this.loadNotificationMemory();
+        } catch (err) {
+            // Fail closed rather than spam if the durable latch cannot be read.
+            this.log.error(`Benachrichtigungsspeicher nicht lesbar; automatische Meldungen pausiert: ${err.message}`);
+        }
 
         // subscribe to foreign car position states (optional)
         if (this.carLatStateId) this.subscribeForeignStates(this.carLatStateId);
@@ -2366,6 +2396,8 @@ async onReady() {
 
         // initialize car position (static or from foreign)
         await this.initCarPosition();
+        this.notificationGpsValid = validPosition(this.carLat, this.carLon);
+        await this.updateNotificationPosition();
         await this.initCarSoc();
         await this.initCarConnected();
         await this.initCarCharging();
@@ -2478,9 +2510,7 @@ async onReady() {
             const lonSt = id === this.carLonStateId ? state : (this.carLonStateId ? await this.getForeignStateAsync(this.carLonStateId).catch(() => null) : null);
             const lat = latSt && latSt.val !== undefined ? latSt.val : undefined;
             const lon = lonSt && lonSt.val !== undefined ? lonSt.val : undefined;
-            if (lat !== undefined && lon !== undefined) {
-                await this.updateCarPosition(lat, lon, `${this.carLatStateId} | ${this.carLonStateId}`);
-            }
+            await this.updateCarPosition(lat, lon, `${this.carLatStateId} | ${this.carLonStateId}`);
             return;
         }
 
@@ -2792,3 +2822,4 @@ if (require.main !== module) {
 } else {
     new CptAdapter();
 }
+

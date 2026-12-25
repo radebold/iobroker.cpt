@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "cpt",
-    "version": "0.7.11",
+    "version": "0.7.12",
     "title": "CPT ChargePoint",
     "titleLang": {
       "en": "CPT ChargePoint",
@@ -55,15 +55,16 @@
     "notifyMaxDistanceM": 500,
     "visHtmlMobileObjectId": "0_userdata.0.Vis.ChargePoint.htmlStationsMobile",
     "visHtmlMobileEnabled": true,
-    "notifyCooldownMin": 15,
+    "notifyCooldownMin": 60,
     "nearestType2Enabled": false,
     "nearestRadiusM": 2000,
     "nearestPageSize": 10,
-    "version": "0.7.10"
+    "version": "0.7.12",
+    "notifyMovementM": 100
   },
   "protectedNative": [],
   "encryptedNative": [],
   "objects": [],
   "instanceObjects": [],
-  "version": "0.7.10"
+  "version": "0.7.12"
 }
