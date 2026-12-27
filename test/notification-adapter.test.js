@@ -116,7 +116,7 @@ test('explicit test notification bypasses normal latch', async () => {
     assert.match(a.dispatched[1].payload.text, /^TEST:/);
 });
 
-test('poll integration: one free sample, API error, two free samples, then repeated busy/free never spam', async () => {
+test('poll integration: one free sample, API error, two free samples, isolated busy spike never spams', async () => {
     const a = await adapter();
     const st = { enabled: true, deviceId1: 123, name: 'Park' };
     const stationData = status => ({
@@ -151,4 +151,89 @@ test('poll integration: one free sample, API error, two free samples, then repea
     await a.updateAllStations([st]);
     await a.updateAllStations([st]);
     assert.equal(a.dispatched.length, 1);
+});
+
+test('parked for two days: only newly freed station sends, even across a restart and concurrent triggers', async (t) => {
+    let now = 1_000_000;
+    t.mock.method(Date, 'now', () => now);
+    const a = await adapter();
+    const st = { enabled: true, deviceId1: 123, deviceId2: 456, name: 'Park' };
+
+    function wire(a) {
+        const payloads = new Map();
+        a.safeFetch = async (id) => payloads.get(id);
+        a.ensureCityChannel = async () => {};
+        a.ensureStationObjects = async () => {};
+        a.ensurePortObjects = async (p, n) => p + '.ports.' + n;
+        a.updateStateIfChanged = async (id, val) => a.states.set(id, { val });
+        a.updateDistanceForStation = async (p) => a.states.set(p + '.distance.m', { val: 250 });
+        a.updateStatusAgeMin = async () => {};
+        a.cleanupObsoletePortStates = async () => {};
+        a.cleanupObsoleteStations = async () => {};
+        a.scheduleVisHtmlUpdate = () => {};
+        a.scheduleNearestType2Update = () => {};
+        return async (p1, p2) => {
+            const data = (status) => status === null ? null : ({
+                city: 'Test', latitude: 48.7, longitude: 9.15,
+                portsInfo: { ports: [{ statusV2: status }] },
+            });
+            now += 5 * 60_000;
+            payloads.set(123, data(p1));
+            payloads.set(456, data(p2));
+            await a.updateAllStations([st]);
+        };
+    }
+
+    const poll = wire(a);
+    await poll('available', 'charging');
+    await poll('available', 'charging');
+    assert.equal(a.dispatched.length, 1);
+    const firstSent = a.notifyGuard.sent.get(key).lastSent;
+    const positionEpoch = a.notifyGuard.epoch;
+    await poll('available', 'available');
+    await poll('available', 'available');
+    await poll('occupied', 'charging');
+    await poll('charging', 'charging');
+    assert.equal(a.notifyGuard.sent.get(key).rearmed, true);
+    await poll('available', 'charging');
+    await poll('available', 'charging');
+    assert.equal(a.dispatched.length, 1, 'cooldown must still hold');
+
+    // The adapter restarts while the opportunity is waiting for cooldown.
+    const b = await adapter(a.states);
+    const pollB = wire(b);
+    assert.equal(b.notifyGuard.sent.get(key).rearmed, true);
+    assert.equal(b.notifyGuard.sent.get(key).lastSent, firstSent);
+    assert.equal(b.notifyGuard.epoch, positionEpoch);
+    now = firstSent + 60 * 60_000;
+    await pollB('available', 'charging');
+    await pollB('available', 'charging');
+    await Promise.all([b.handleCarContextChange('soc'), b.attemptNotifyForStation(key, 'gps')]);
+    assert.equal(b.dispatched.length, 1, 'available after cooldown sends once');
+    assert.equal(b.notifyGuard.sent.get(key).rearmed, false);
+
+    // Days later at the same GPS position: partial API failure, fault,
+    // a one-poll busy spike and 1/2 -> 2/2 cannot manufacture occupancy.
+    now += 2 * 24 * 60 * 60_000;
+    await pollB('charging', null);
+    await pollB('charging', null);
+    await pollB('charging', 'faulted');
+    await pollB('charging', 'faulted');
+    await pollB('occupied', 'occupied');
+    await pollB('available', 'charging');
+    await pollB('available', 'available');
+    await pollB('available', 'available');
+    assert.equal(b.dispatched.length, 1);
+    assert.equal(b.notifyGuard.sent.get(key).rearmed, false);
+
+    await pollB('in_use', 'occupied');
+    await pollB('in_use', 'charging');
+    await pollB('available', 'occupied');
+    assert.equal(b.dispatched.length, 1, 'first free sample is not enough');
+    await pollB('available', 'occupied');
+    assert.equal(b.dispatched.length, 2, 'new confirmed opportunity while parked');
+    assert.equal(b.notifyGuard.epoch, positionEpoch);
+    await pollB('available', 'available');
+    await pollB('available', 'available');
+    assert.equal(b.dispatched.length, 2);
 });

@@ -362,8 +362,8 @@
             "en": "Notify cooldown (minutes)"
           },
           "help": {
-            "de": "Mindestabstand zwischen zwei automatischen Meldungen pro Station, auch nach Fahrzeugbewegung. 0 = kein zeitlicher Cooldown. Am gleichen Standort bleibt die Meldung unabhängig davon gesperrt.",
-            "en": "Minimum time between automatic notifications per station, even after vehicle movement. 0 = no time cooldown. Notifications remain blocked at the same location regardless."
+            "de": "Mindestabstand zwischen zwei automatischen Meldungen pro Station, auch nach bestätigter Vollbelegung und erneuter Freigabe oder Fahrzeugbewegung. 0 = kein zeitlicher Cooldown.",
+            "en": "Minimum time between automatic notifications per station, including after confirmed full occupancy and renewed availability or vehicle movement. 0 = no time cooldown."
           }
         },
         "notifyMovementM": {
@@ -375,8 +375,8 @@
             "en": "GPS movement threshold (m)"
           },
           "help": {
-            "de": "Erst eine Standortänderung um mindestens diese Entfernung, bestätigt nach 30 Sekunden, gibt die Stationsmeldung wieder frei. Die zeitliche Sperre gilt weiterhin.",
-            "en": "Only a position change of at least this distance, confirmed after 30 seconds, rearms a station notification. The time cooldown still applies."
+            "de": "Eine Standortänderung um mindestens diese Entfernung, bestätigt nach 30 Sekunden, kann eine erneute Meldung freigeben. Auch eine bestätigte Vollbelegung mit erneuter Verfügbarkeit gibt die Meldung frei. Der Cooldown gilt weiterhin.",
+            "en": "A position change of at least this distance, confirmed after 30 seconds, can rearm notifications. Confirmed full occupancy followed by availability also rearms them. The time cooldown still applies."
           }
         },
         "nearestType2Enabled": {

@@ -1243,6 +1243,21 @@ class CptAdapter extends utils.Adapter {
         return this.queueNotificationWork(() => this.observeNotificationPosition());
     }
 
+    async observeNotificationAvailability(key, context, valid) {
+        // Serialize the rearm and its persisted write with notification
+        // reservations so a concurrent GPS/SoC trigger cannot overwrite it.
+        return this.queueNotificationWork(async () => {
+            if (!this.notifyGuard) return;
+            const interval = configNumber(this.config?.interval, 5, 1);
+            const maxGapMs = (2 * interval + 1) * 60_000;
+            if (this.notifyGuard.observeAvailability(key, context, valid, Date.now(), maxGapMs)) {
+                this.notificationMemoryDirty = true;
+                this.log.debug(`Notify wieder freigegeben: ${context.stationName} (${context.city}) – Vollbelegung bestätigt`);
+            }
+            if (this.notificationMemoryDirty) await this.persistNotificationMemory();
+        });
+    }
+
     stationHasNotifyTarget(stationPrefixRel, stationName) {
         return this.getSubscriptions().some((s) =>
             s && isTrue(s.enabled) && String(s.recipient || '').trim() &&
@@ -1630,9 +1645,19 @@ class CptAdapter extends utils.Adapter {
             // Availability must be confirmed by two consecutive successful polls.
             // Polls also retry eligible notifications after the cooldown expires.
             if (firstNotifySample) {
-                this.notifyGuard?.observeAvailability(notifyKey, {
+                const statuses = ports.map((p) => this.normalizeStatus(p?.statusV2 || p?.status));
+                // A failed/missing port query is not proof of full occupancy.
+                // All configured device queries must be present for a fresh
+                // notification sample. Keep the existing VIS independent.
+                const complete = !!valid && !!data1 && (!st.deviceId2 || !!data2) &&
+                    statuses.length === portCount && statuses.every((status) =>
+                        status !== 'unknown' && status !== 'undefined' && status !== 'null');
+                const fullyOccupied = complete && freePorts === 0 &&
+                    statuses.every((status) => ['in_use', 'charging', 'occupied'].includes(status));
+                await this.observeNotificationAvailability(notifyKey, {
                     stationPrefixRel: stationPrefix, city, stationName: st.name, freePorts, portCount,
-                }, valid);
+                    fullyOccupied,
+                }, complete);
                 await this.attemptNotifyForStation(notifyKey, 'availabilityPoll');
             }
 

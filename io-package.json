@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "cpt",
-    "version": "0.7.12",
+    "version": "0.7.13",
     "title": "CPT ChargePoint",
     "titleLang": {
       "en": "CPT ChargePoint",
@@ -59,12 +59,12 @@
     "nearestType2Enabled": false,
     "nearestRadiusM": 2000,
     "nearestPageSize": 10,
-    "version": "0.7.12",
+    "version": "0.7.13",
     "notifyMovementM": 100
   },
   "protectedNative": [],
   "encryptedNative": [],
   "objects": [],
   "instanceObjects": [],
-  "version": "0.7.12"
+  "version": "0.7.13"
 }
